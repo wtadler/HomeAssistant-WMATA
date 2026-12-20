@@ -1,6 +1,6 @@
 # HomeAssistant-WMATA
 
-**_February 2026 note: This is a fork of @benlikethecolor's [original repository](https://github.com/benlikethecolor/HomeAssistant-WMATA), which has not been updated since summer 2025. This fork continues maintenance and resolves several open issues from the original project._**
+**_December 2026 note: [@benlikethecolor's original repository](https://github.com/benlikethecolor/HomeAssistant-WMATA) is actively maintained again, with a 3.0 rewrite. Use it for new installs. This fork stays on 2.x and carries one fix: since WMATA's December 9, 2026 feed change, bus arrivals come from WMATA's GTFS-Realtime feed instead of the broken jPredictions API ([benlikethecolor/HomeAssistant-WMATA#33](https://github.com/benlikethecolor/HomeAssistant-WMATA/issues/33))._**
 
 Integration to connect with the WMATA API to report upcoming trains/buses at local stops. 
 
