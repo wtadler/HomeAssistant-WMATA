@@ -4,13 +4,59 @@ from datetime import timedelta
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_API_KEY, CONF_ID
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+import asyncio
 import logging
+import time
 import aiohttp
+
+from .gtfs import StaticData, parse_static, predictions_at_stop
 
 _LOGGER = logging.getLogger(__name__)
 
 CONF_SERVICE_TYPE = "service_type"
+
+BUS_REALTIME_URL = "https://api.wmata.com/gtfs/bus-gtfsrt-tripupdates.pb"
+BUS_STATIC_URL = "https://api.wmata.com/gtfs/bus-gtfs-static.zip"
+REALTIME_MAX_AGE = 20  # seconds; every bus stop entry shares one download
+STATIC_MAX_AGE = 24 * 60 * 60  # the schedule file is about 30 MB, so fetch it daily
+
+
+class BusFeedCache:
+    """WMATA's bus GTFS feeds, downloaded once and shared by every bus stop entry."""
+
+    def __init__(self, hass: HomeAssistant, headers: dict) -> None:
+        self.hass = hass
+        self.headers = headers
+        self.static = StaticData()
+        self._static_at = 0.0
+        self._realtime = b""
+        self._realtime_at = 0.0
+        self._lock = asyncio.Lock()
+
+    async def _download(self, url: str) -> bytes:
+        session = async_get_clientsession(self.hass)
+        async with session.get(url, headers=self.headers) as response:
+            if response.status != 200:
+                raise APIConnectionError(f"WMATA returned HTTP {response.status} for {url}")
+            return await response.read()
+
+    async def async_get(self) -> tuple[bytes, StaticData]:
+        """Return the current TripUpdates feed and the schedule data."""
+        async with self._lock:
+            now = time.monotonic()
+            if now - self._static_at > STATIC_MAX_AGE:
+                try:
+                    raw = await self._download(BUS_STATIC_URL)
+                    self.static = await self.hass.async_add_executor_job(parse_static, raw)
+                    self._static_at = now
+                except Exception as err:  # keep the last schedule; destinations are optional
+                    _LOGGER.warning("Could not load WMATA's bus schedule file: %s", err)
+            if now - self._realtime_at > REALTIME_MAX_AGE:
+                self._realtime = await self._download(BUS_REALTIME_URL)
+                self._realtime_at = now
+            return self._realtime, self.static
 
 
 @dataclass
@@ -69,8 +115,8 @@ class WmataCoordinator(DataUpdateCoordinator):
     async def async_initialize(self):
         """Asynchronously initialize additional attributes."""
         if self.service_type == "bus":
-            data = await self.async_get_bus_data_at_stop(self.bus_stop)
-            self.bus_stop_name = data["stop_name"]
+            _, static = await self._bus_feeds().async_get()
+            self.bus_stop_name = static.stop_names.get(self.bus_stop, self.bus_stop)
             
             
 
@@ -123,18 +169,20 @@ class WmataCoordinator(DataUpdateCoordinator):
 
                 return train_predictions["Trains"]
 
-    async def async_get_bus_data_at_stop(self, stop_code: str) -> dict:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(
-                f"{URL}/NextBusService.svc/json/jPredictions?StopID={stop_code}",
-                headers=self.headers,
-            ) as response:
-                data = await response.json()
+    def _bus_feeds(self) -> BusFeedCache:
+        domain_data = self.hass.data.setdefault(DOMAIN, {})
+        if "_bus_feeds" not in domain_data:
+            domain_data["_bus_feeds"] = BusFeedCache(self.hass, self.headers)
+        return domain_data["_bus_feeds"]
 
-                return {
-                    "stop_name": data.get("StopName"),
-                    "predictions": data.get("Predictions", []),
-                }
+    async def async_get_bus_data_at_stop(self, stop_code: str) -> dict:
+        feed, static = await self._bus_feeds().async_get()
+        return {
+            "stop_name": static.stop_names.get(stop_code, stop_code),
+            "predictions": await self.hass.async_add_executor_job(
+                predictions_at_stop, feed, stop_code, time.time(), static.headsigns
+            ),
+        }
 
 
 
